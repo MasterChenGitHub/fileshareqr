@@ -1,0 +1,722 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>File Share QR 原型</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+  <style>
+    body { font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif; }
+  </style>
+</head>
+<body class="min-h-screen bg-stone-200 text-stone-900">
+  <header class="mx-auto max-w-6xl px-6 pt-8">
+    <p class="text-sm font-medium text-stone-500">File Share QR · 可交互原型</p>
+    <h1 class="mt-1 text-2xl font-semibold tracking-tight">文件夹分享，或用一条链接生成二维码</h1>
+    <p class="mt-2 max-w-3xl text-sm leading-6 text-stone-600">
+      左边是桌面窗口，两种方式选一种。文件夹分享会列出目录并记下下载。链接二维码只生成二维码，比如一个 CDN 文件地址，不显示连接日志。右边模拟手机打开后的页面。
+    </p>
+  </header>
+
+  <main class="mx-auto flex max-w-6xl flex-col items-center gap-8 px-6 py-8 lg:flex-row lg:items-start lg:justify-center">
+    <section id="desktop" class="w-full max-w-[420px] shrink-0"></section>
+    <section id="phone" class="w-[320px] shrink-0"></section>
+  </main>
+
+  <script>
+    const IP = "192.168.1.23";
+    const PORT = 8080;
+
+    const folders = [
+      {
+        name: "项目资料",
+        diskPath: "/Users/chen/Documents/项目资料",
+        entries: {
+          "": [
+            { name: "合同", dir: true },
+            { name: "照片", dir: true },
+            { name: "说明.txt", size: 4096, modified: "2026-10-12 09:30" },
+            { name: "报价单.pdf", size: 182340, modified: "2026-10-14 16:05" },
+          ],
+          "合同": [
+            { name: "2026-服务协议.pdf", size: 1258291, modified: "2026-10-08 11:20" },
+            { name: "附件.xlsx", size: 88064, modified: "2026-10-08 11:24" },
+          ],
+          "照片": [
+            { name: "工地-01.jpg", size: 3565158, modified: "2026-10-02 18:12" },
+            { name: "工地-02.jpg", size: 2936013, modified: "2026-10-02 18:13" },
+          ],
+        },
+      },
+      {
+        name: "下载",
+        diskPath: "/Users/chen/Downloads",
+        entries: {
+          "": [
+            { name: "安装说明.txt", size: 1204, modified: "2026-09-30 08:00" },
+            { name: "录屏.mp4", size: 52428800, modified: "2026-10-11 20:41" },
+          ],
+        },
+      },
+      {
+        name: "空文件夹",
+        diskPath: "/Users/chen/Desktop/空文件夹",
+        entries: { "": [] },
+      },
+    ];
+
+    let share = null;
+    let pickerOpen = false;
+    let openedUrl = null;
+    let relParts = [];
+    let toast = "";
+    let toastTimer = 0;
+    let copied = "";
+    let shareMethod = "qr";
+    let logs = [];
+    let desktopNotice = "";
+    let desktopNoticeTimer = 0;
+    let linkUrl = null;
+    let draftLink = "";
+    let linkNotice = "";
+
+    function shareUrl(name) {
+      return "http://" + IP + ":" + PORT + "/" + name + "/";
+    }
+
+    function phoneUrl() {
+      if (!openedUrl) return "";
+      if (linkUrl && openedUrl === linkUrl) return openedUrl;
+      const tail = relParts.join("/");
+      return openedUrl + (tail ? tail + "/" : "");
+    }
+
+    function currentFolder() {
+      if (!share || openedUrl !== shareUrl(share.name)) return null;
+      return share;
+    }
+
+    function listKey() {
+      return relParts.join("/");
+    }
+
+    function listEntries(folder) {
+      const rows = (folder.entries[listKey()] || []).slice();
+      rows.sort((a, b) => {
+        if (!!a.dir !== !!b.dir) return a.dir ? -1 : 1;
+        return a.name.localeCompare(b.name, "zh");
+      });
+      return rows;
+    }
+
+    function formatSize(bytes) {
+      if (bytes < 1024) return bytes + " B";
+      const units = ["KB", "MB", "GB"];
+      let value = bytes / 1024;
+      let unit = 0;
+      while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit += 1;
+      }
+      return value.toFixed(1) + " " + units[unit];
+    }
+
+    function showToast(message) {
+      toast = message;
+      clearTimeout(toastTimer);
+      render();
+      toastTimer = setTimeout(() => {
+        toast = "";
+        render();
+      }, 2200);
+    }
+
+    function showDesktopNotice(message) {
+      desktopNotice = message;
+      clearTimeout(desktopNoticeTimer);
+      render();
+      desktopNoticeTimer = setTimeout(() => {
+        desktopNotice = "";
+        render();
+      }, 2200);
+    }
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text != null) node.textContent = text;
+      return node;
+    }
+
+    function logo(size) {
+      const img = document.createElement("img");
+      img.src = "../assets/logo.png";
+      img.alt = "File Share QR";
+      img.width = size;
+      img.height = size;
+      img.className = "shrink-0";
+      return img;
+    }
+
+    function brand(size) {
+      const row = el("div", "flex items-center gap-3.5");
+      const text = el("div", "min-w-0");
+      text.append(
+        el("p", "text-lg font-semibold leading-tight text-stone-900", "File Share QR"),
+        el("p", "mt-0.5 text-xs text-stone-500", "文件夹或链接")
+      );
+      row.append(logo(size), text);
+      return row;
+    }
+
+    function methodButton(label, selected, onClick) {
+      const className = selected
+        ? "h-10 flex-1 rounded-xl bg-emerald-800 text-sm font-semibold text-white"
+        : "h-10 flex-1 rounded-xl bg-white text-sm font-semibold text-stone-900 ring-1 ring-stone-200 hover:bg-stone-50";
+      return button(label, className, onClick);
+    }
+
+    function button(label, className, onClick) {
+      const node = el("button", className, label);
+      node.type = "button";
+      node.addEventListener("click", onClick);
+      return node;
+    }
+
+    function downloadFile(file) {
+      const blob = new Blob(
+        ["File Share QR 原型文件\n" + file.name + "\n大小 " + formatSize(file.size) + "\n"],
+        { type: "application/octet-stream" }
+      );
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = file.name;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      if (share && openedUrl === shareUrl(share.name)) {
+        const relative = relParts.concat(file.name).join("/");
+        logs.unshift("客厅的 iPhone 下载 " + relative);
+      }
+      showToast("已开始下载 " + file.name);
+    }
+
+    function clearNotices() {
+      desktopNotice = "";
+      toast = "";
+      clearTimeout(desktopNoticeTimer);
+      clearTimeout(toastTimer);
+    }
+
+    function chooseFolder(folder) {
+      share = folder;
+      linkUrl = null;
+      linkNotice = "";
+      pickerOpen = false;
+      copied = "";
+      shareMethod = "qr";
+      logs = [];
+      clearNotices();
+      render();
+    }
+
+    function stopShare() {
+      share = null;
+      linkUrl = null;
+      linkNotice = "";
+      pickerOpen = false;
+      copied = "";
+      shareMethod = "qr";
+      logs = [];
+      clearNotices();
+      render();
+    }
+
+    function normalizeShareLink(input) {
+      let text = input.trim();
+      if (!text || /\s/.test(text)) return null;
+      if (!text.includes("://")) text = "https://" + text;
+      let uri;
+      try {
+        uri = new URL(text);
+      } catch (error) {
+        return null;
+      }
+      if (uri.protocol !== "http:" && uri.protocol !== "https:") return null;
+      const host = uri.hostname;
+      if (!host || (host !== "localhost" && !host.includes("."))) return null;
+      return uri.toString();
+    }
+
+    function linkHost(url) {
+      try {
+        return new URL(url).host || url;
+      } catch (error) {
+        return url;
+      }
+    }
+
+    function linkFileName(url) {
+      try {
+        const uri = new URL(url);
+        const parts = uri.pathname.split("/").filter(Boolean);
+        return parts.length ? decodeURIComponent(parts[parts.length - 1]) : uri.host;
+      } catch (error) {
+        return "链接";
+      }
+    }
+
+    function activeQr() {
+      if (linkUrl) return { url: linkUrl, fileName: linkFileName(linkUrl) };
+      if (share) return { url: shareUrl(share.name), fileName: share.name };
+      return null;
+    }
+
+    function createLink() {
+      const url = normalizeShareLink(draftLink);
+      if (!url) {
+        linkNotice = "请输入有效的链接，以 http:// 或 https:// 开头。";
+        render();
+        return;
+      }
+      share = null;
+      logs = [];
+      shareMethod = "qr";
+      linkUrl = url;
+      linkNotice = "";
+      clearNotices();
+      render();
+    }
+
+    function scan() {
+      if (linkUrl) {
+        openedUrl = linkUrl;
+        relParts = [];
+        render();
+        return;
+      }
+      if (!share) return;
+      openedUrl = shareUrl(share.name);
+      relParts = [];
+      render();
+    }
+
+    function openDir(name) {
+      relParts.push(name);
+      render();
+    }
+
+    function goUp() {
+      relParts.pop();
+      render();
+    }
+
+    function copyLink() {
+      const target = activeQr();
+      if (!target) return;
+      const url = target.url;
+      const done = () => {
+        copied = "已复制";
+        showDesktopNotice("已复制");
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(done, done);
+      } else {
+        done();
+      }
+    }
+
+    function qrFileName(name) {
+      const cleaned = name.replace(/[\\/:*?"<>|]/g, "_").trim();
+      return (cleaned || "share") + ".png";
+    }
+
+    function saveQrPng() {
+      const target = activeQr();
+      if (!target || typeof qrcode !== "function") {
+        showDesktopNotice("无法保存图片。");
+        return;
+      }
+      const qr = qrcode(0, "M");
+      qr.addData(target.url);
+      qr.make();
+      const holder = document.createElement("div");
+      holder.innerHTML = qr.createSvgTag(8, 0);
+      const svg = holder.querySelector("svg");
+      if (!svg) {
+        showDesktopNotice("无法保存图片。");
+        return;
+      }
+      const xml = new XMLSerializer().serializeToString(svg);
+      const objectUrl = URL.createObjectURL(new Blob([xml], { type: "image/svg+xml" }));
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 768;
+        canvas.height = 768;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, 768, 768);
+        ctx.drawImage(img, 0, 0, 768, 768);
+        URL.revokeObjectURL(objectUrl);
+        canvas.toBlob((png) => {
+          if (!png) {
+            showDesktopNotice("无法保存图片。");
+            return;
+          }
+          const link = document.createElement("a");
+          link.href = URL.createObjectURL(png);
+          link.download = qrFileName(target.fileName);
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+          showDesktopNotice("已保存图片");
+        }, "image/png");
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        showDesktopNotice("无法保存图片。");
+      };
+      img.src = objectUrl;
+    }
+
+    function paintQr(host, url) {
+      if (typeof qrcode !== "function") {
+        host.replaceChildren(el("p", "w-[220px] px-3 text-center text-xs leading-5 text-stone-500", "二维码组件未加载，链接仍可复制。"));
+        return;
+      }
+      const qr = qrcode(0, "M");
+      qr.addData(url);
+      qr.make();
+      host.innerHTML = qr.createSvgTag(4, 2);
+      const svg = host.querySelector("svg");
+      if (!svg) return;
+      svg.setAttribute("width", "208");
+      svg.setAttribute("height", "208");
+      svg.setAttribute("role", "img");
+      svg.setAttribute("aria-label", "分享链接二维码");
+    }
+
+    function renderDesktop() {
+      const root = document.getElementById("desktop");
+      root.replaceChildren();
+
+      const frame = el("div", "relative overflow-hidden rounded-xl bg-stone-100 shadow-xl ring-1 ring-black/10");
+      const bar = el("div", "flex items-center gap-2 border-b border-stone-200 bg-stone-50 px-3 py-2");
+      bar.append(
+        el("span", "h-2.5 w-2.5 rounded-full bg-stone-300"),
+        el("span", "h-2.5 w-2.5 rounded-full bg-stone-300"),
+        el("span", "h-2.5 w-2.5 rounded-full bg-stone-300"),
+        el("span", "ml-2 text-xs font-medium text-stone-500", "File Share QR")
+      );
+      frame.append(bar);
+
+      const body = el("div", "flex h-[640px] flex-col overflow-y-auto px-6 py-7");
+      if (linkUrl) {
+        const head = el("div", "flex items-center gap-3");
+        head.append(logo(40), el("span", "rounded-full bg-emerald-50 px-2.5 py-1 text-sm font-semibold text-emerald-800", "二维码"));
+        body.append(head);
+        body.append(el("h2", "mt-4 text-2xl font-semibold break-all text-stone-900", linkHost(linkUrl)));
+        const card = el("div", "mt-4 rounded-2xl border border-stone-200 bg-white px-4 py-4");
+        const qrHost = el("div", "mx-auto h-[208px] w-[208px]");
+        card.append(qrHost);
+        const urlText = el("p", "mt-3 break-all text-center text-xs leading-5 text-stone-700");
+        urlText.textContent = linkUrl;
+        card.append(urlText);
+        card.append(button(
+          "保存图片",
+          "mt-3 h-12 w-full rounded-xl bg-white text-sm font-semibold text-stone-900 ring-1 ring-stone-200 hover:bg-stone-50",
+          saveQrPng
+        ));
+        body.append(card);
+        queueMicrotask(() => paintQr(qrHost, linkUrl));
+        body.append(button(
+          "复制链接",
+          "mt-4 h-12 rounded-xl bg-emerald-800 text-sm font-semibold text-white hover:bg-emerald-900",
+          copyLink
+        ));
+        body.append(button(
+          "返回",
+          "mt-2 h-12 rounded-xl bg-white text-sm font-semibold text-stone-900 ring-1 ring-stone-200 hover:bg-stone-50",
+          stopShare
+        ));
+        body.append(el("p", "mt-4 text-xs leading-5 text-stone-500", "扫这个二维码就会打开这条链接。"));
+      } else if (!share) {
+        body.append(brand(56));
+        body.append(el("p", "mt-6 text-sm font-semibold text-stone-900", "两种方式，选一种。"));
+        const folderCard = el("div", "mt-3 rounded-2xl border border-stone-200 bg-white px-4 py-4");
+        folderCard.append(el("p", "text-sm font-semibold text-stone-900", "文件夹分享"));
+        folderCard.append(el("p", "mt-1.5 text-xs leading-5 text-stone-500", "在局域网里分享一个文件夹。手机扫码后可以浏览目录，点文件即可下载。"));
+        folderCard.append(button(
+          "选择文件夹",
+          "mt-3 h-12 w-full rounded-xl bg-emerald-800 text-sm font-semibold text-white hover:bg-emerald-900",
+          () => { pickerOpen = true; render(); }
+        ));
+        body.append(folderCard);
+        const linkCard = el("div", "mt-3 rounded-2xl border border-stone-200 bg-white px-4 py-4");
+        linkCard.append(el("p", "text-sm font-semibold text-stone-900", "链接二维码"));
+        linkCard.append(el("p", "mt-1.5 text-xs leading-5 text-stone-500", "填入一个文件链接，比如 CDN 地址，只生成二维码。"));
+        const input = document.createElement("input");
+        input.type = "url";
+        input.value = draftLink;
+        input.placeholder = "https://cdn.example.com/file.zip";
+        input.className = "mt-3 h-11 w-full rounded-xl border border-stone-200 bg-stone-50 px-3 text-sm text-stone-900 outline-none focus:border-emerald-800";
+        input.addEventListener("input", () => { draftLink = input.value; });
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") createLink();
+        });
+        linkCard.append(input);
+        if (linkNotice) {
+          linkCard.append(el("p", "mt-2 text-xs leading-5 text-rose-800", linkNotice));
+        }
+        linkCard.append(button(
+          "生成二维码",
+          "mt-3 h-12 w-full rounded-xl bg-emerald-800 text-sm font-semibold text-white hover:bg-emerald-900",
+          createLink
+        ));
+        body.append(linkCard);
+      } else {
+        const url = shareUrl(share.name);
+        const head = el("div", "flex items-center gap-3");
+        head.append(logo(40), el("span", "rounded-full bg-emerald-50 px-2.5 py-1 text-sm font-semibold text-emerald-800", "正在分享"));
+        body.append(head);
+        body.append(el("h2", "mt-4 text-2xl font-semibold text-stone-900", share.name));
+        body.append(el("p", "mt-1 break-all text-xs leading-5 text-stone-500", share.diskPath));
+
+        const methods = el("div", "mt-4 flex gap-2");
+        methods.append(methodButton("二维码", shareMethod === "qr", () => { shareMethod = "qr"; render(); }));
+        methods.append(methodButton("链接", shareMethod === "url", () => { shareMethod = "url"; render(); }));
+        body.append(methods);
+
+        const stack = el("div", "folder-method-card relative mt-4");
+        const qrCard = el("div", "flex flex-col rounded-2xl border border-stone-200 bg-white px-4 py-4");
+        const qrHost = el("div", "mx-auto h-[208px] w-[208px]");
+        qrCard.append(qrHost);
+        const qrUrl = el("p", "mt-3 break-all text-center text-xs leading-5 text-stone-700");
+        qrUrl.textContent = url;
+        qrCard.append(qrUrl);
+        qrCard.append(button(
+          "保存图片",
+          "mt-3 h-12 w-full rounded-xl bg-white text-sm font-semibold text-stone-900 ring-1 ring-stone-200 hover:bg-stone-50",
+          saveQrPng
+        ));
+        const linkCard = el("div", "absolute inset-0 flex flex-col rounded-2xl border border-stone-200 bg-white px-4 py-4");
+        linkCard.append(el("p", "text-sm font-semibold text-stone-900", "链接分享"));
+        const well = el("div", "mt-3 flex flex-1 items-start rounded-xl bg-stone-50 px-4 py-4 ring-1 ring-stone-200");
+        const linkUrlText = el("p", "text-base font-semibold leading-7 text-stone-900");
+        url.split("/").forEach((part, index, all) => {
+          linkUrlText.append(document.createTextNode(part));
+          if (index < all.length - 1) {
+            linkUrlText.append(document.createTextNode("/"));
+            linkUrlText.append(document.createElement("wbr"));
+          }
+        });
+        well.append(linkUrlText);
+        linkCard.append(well);
+        linkCard.append(el("p", "mt-3 text-xs leading-5 text-stone-500", "复制后发给同一 Wi-Fi 下的手机，用浏览器打开就能下载。"));
+        if (shareMethod === "qr") {
+          linkCard.classList.add("invisible", "pointer-events-none");
+          queueMicrotask(() => paintQr(qrHost, url));
+        } else {
+          qrCard.classList.add("invisible", "pointer-events-none");
+        }
+        stack.append(qrCard, linkCard);
+        body.append(stack);
+
+        body.append(button(
+          "复制链接",
+          "mt-4 h-12 rounded-xl bg-emerald-800 text-sm font-semibold text-white hover:bg-emerald-900",
+          copyLink
+        ));
+        const row = el("div", "mt-2 flex gap-2");
+        row.append(button(
+          "更换文件夹",
+          "h-12 flex-1 rounded-xl bg-white text-sm font-semibold text-stone-900 ring-1 ring-stone-200 hover:bg-stone-50",
+          () => { pickerOpen = true; render(); }
+        ));
+        row.append(button(
+          "停止分享",
+          "h-12 flex-1 rounded-xl bg-white text-sm font-semibold text-stone-900 ring-1 ring-stone-200 hover:bg-stone-50",
+          stopShare
+        ));
+        body.append(row);
+
+        body.append(el("p", "mt-4 text-sm font-semibold text-stone-900", "连接日志"));
+        const logCard = el("div", "mt-2 rounded-2xl border border-stone-200 bg-white px-3 py-2.5");
+        if (!logs.length) {
+          logCard.append(el("p", "text-xs text-stone-500", "还没有下载"));
+        } else {
+          logs.forEach((line) => logCard.append(el("p", "py-1 text-sm leading-5 text-stone-900", line)));
+        }
+        body.append(logCard);
+        body.append(el("p", "mt-4 text-xs leading-5 text-stone-500", "手机和电脑连同一个 Wi-Fi。扫二维码，或把链接发到手机浏览器打开。页面列出当前目录，点文件名就会下载。"));
+      }
+
+      frame.append(body);
+
+      if (pickerOpen) {
+        const mask = el("div", "absolute inset-0 z-10 flex items-end bg-black/30 p-3 sm:items-center");
+        const dialog = el("div", "w-full rounded-lg bg-white p-4 shadow-lg");
+        dialog.append(el("h3", "text-sm font-semibold", "选择文件夹"));
+        dialog.append(el("p", "mt-1 text-xs text-stone-500", "原型里是示例目录。正式应用会打开系统的文件夹选择窗口。"));
+        const list = el("div", "mt-3 divide-y divide-stone-100");
+        folders.forEach((folder) => {
+          const item = button(
+            "",
+            "flex w-full flex-col items-start px-1 py-3 text-left hover:bg-stone-50",
+            () => chooseFolder(folder)
+          );
+          item.append(el("span", "text-sm font-medium", folder.name));
+          item.append(el("span", "mt-0.5 break-all text-xs text-stone-500", folder.diskPath));
+          list.append(item);
+        });
+        dialog.append(list);
+        dialog.append(button(
+          "取消",
+          "mt-2 text-sm text-stone-500 hover:text-stone-800",
+          () => { pickerOpen = false; render(); }
+        ));
+        mask.append(dialog);
+        frame.append(mask);
+      }
+
+      if (desktopNotice) {
+        const bar = el(
+          "div",
+          "pointer-events-none absolute inset-x-4 bottom-4 z-20 rounded-lg bg-stone-900 px-3 py-2.5 text-center text-sm text-white shadow-lg"
+        );
+        bar.textContent = desktopNotice;
+        frame.append(bar);
+      }
+
+      root.append(frame);
+    }
+
+    function renderPhone() {
+      const root = document.getElementById("phone");
+      root.replaceChildren();
+
+      const shell = el("div", "overflow-hidden rounded-[2rem] bg-stone-950 p-3 shadow-xl ring-1 ring-black/20");
+      const screen = el("div", "flex h-[640px] flex-col overflow-hidden rounded-[1.4rem] bg-stone-100");
+      const status = el("div", "flex items-center justify-between px-5 pt-3 text-[11px] text-stone-500");
+      status.append(el("span", "", "9:41"), el("span", "", "Wi-Fi"));
+      screen.append(status);
+
+      const address = el("div", "mx-3 mt-2 truncate rounded-full bg-white px-3 py-1.5 text-center text-[11px] text-stone-600 ring-1 ring-stone-200");
+      address.textContent = openedUrl ? phoneUrl() : "未打开链接";
+      screen.append(address);
+
+      const page = el("div", "relative mt-3 flex-1 overflow-y-auto bg-stone-100");
+      const folder = currentFolder();
+      const externalOpen = Boolean(linkUrl) && openedUrl === linkUrl;
+
+      if (externalOpen) {
+        const box = el("div", "px-5 py-8");
+        box.append(el("p", "text-[13px] font-semibold text-emerald-800", "File Share QR"));
+        box.append(el("h2", "mt-2 text-lg font-semibold break-all", linkHost(linkUrl)));
+        const shown = el("p", "mt-3 break-all text-sm leading-6 text-stone-800");
+        shown.textContent = linkUrl;
+        box.append(shown);
+        box.append(el("p", "mt-4 text-xs leading-5 text-stone-500", "手机已打开这条链接。它不经过电脑上的文件夹，所以没有下载记录。"));
+        page.append(box);
+      } else if (!openedUrl) {
+        const empty = el("div", "px-5 py-16 text-center");
+        empty.append(el("p", "text-sm font-medium", "打开分享页面"));
+        empty.append(el("p", "mt-2 text-xs leading-5 text-stone-500", "这里模拟手机浏览器。桌面开始分享后，点下面的按钮，相当于扫了二维码或打开了链接。"));
+        const scanBtn = button(
+          "模拟扫码",
+          "mt-5 rounded-lg bg-stone-900 px-4 py-2 text-sm font-medium text-white disabled:bg-stone-300",
+          scan
+        );
+        scanBtn.disabled = !share && !linkUrl;
+        empty.append(scanBtn);
+        page.append(empty);
+      } else if (!folder) {
+        const gone = el("div", "px-5 py-16 text-center");
+        gone.append(el("p", "text-sm font-medium", "无法打开这个链接"));
+        gone.append(el("p", "mt-2 text-xs leading-5 text-stone-500", "电脑已停止分享，或已经换成了别的内容。请重新打开现在的二维码或链接。"));
+        gone.append(button(
+          "重新扫码",
+          "mt-5 rounded-lg bg-stone-900 px-4 py-2 text-sm font-medium text-white disabled:bg-stone-300",
+          scan
+        ));
+        const again = gone.lastChild;
+        again.disabled = !share && !linkUrl;
+        page.append(gone);
+      } else {
+        const heading = el("div", "border-b border-stone-200 bg-white px-4 py-4");
+        const where = relParts.length ? share.name + "/" + relParts.join("/") : share.name;
+        heading.append(el("p", "text-[13px] font-semibold text-emerald-800", "File Share QR"));
+        heading.append(el("h2", "mt-1 text-lg font-semibold break-all", where));
+        page.append(heading);
+
+        const list = el("div", "mt-3 divide-y divide-stone-200 bg-white");
+        if (relParts.length) {
+          const up = button(
+            "../ 上级目录",
+            "flex w-full items-center px-4 py-3 text-left text-sm text-emerald-800 hover:bg-stone-50",
+            goUp
+          );
+          list.append(up);
+        }
+
+        const rows = listEntries(folder);
+        if (!rows.length && !relParts.length) {
+          list.append(el("p", "px-4 py-8 text-sm text-stone-500", "这个文件夹是空的"));
+        }
+        rows.forEach((entry) => {
+          if (entry.dir) {
+            const dirBtn = button(
+              "",
+              "flex w-full items-center justify-between px-4 py-3 text-left hover:bg-stone-50",
+              () => openDir(entry.name)
+            );
+            const name = el("span", "text-sm font-medium", entry.name + "/");
+            dirBtn.append(name, el("span", "text-xs text-stone-400", "文件夹"));
+            list.append(dirBtn);
+          } else {
+            const fileBtn = button(
+              "",
+              "flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-stone-50",
+              () => downloadFile(entry)
+            );
+            const meta = el("span", "min-w-0");
+            meta.append(el("span", "block truncate text-sm", entry.name));
+            meta.append(el("span", "mt-0.5 block text-[11px] text-stone-400", entry.modified));
+            fileBtn.append(meta, el("span", "shrink-0 text-xs text-stone-500", formatSize(entry.size)));
+            list.append(fileBtn);
+          }
+        });
+        page.append(list);
+      }
+
+      if (toast) {
+        const bar = el("div", "absolute inset-x-3 bottom-3 rounded-md bg-stone-900 px-3 py-2 text-center text-xs text-white");
+        bar.textContent = toast;
+        page.append(bar);
+      }
+
+      screen.append(page);
+      shell.append(screen);
+      root.append(shell);
+    }
+
+    function render() {
+      renderDesktop();
+      renderPhone();
+    }
+
+    const params = new URLSearchParams(location.search);
+    if (params.get("preview") === "phone") {
+      share = folders[0];
+      openedUrl = shareUrl(share.name);
+      relParts = ["合同"];
+    }
+
+    render();
+  </script>
+</body>
+</html>
